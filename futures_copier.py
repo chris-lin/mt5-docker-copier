@@ -61,8 +61,67 @@ tradovate_ws_status = {
 }
 
 
+# Per-account Tradovate token health (in-memory only, never persisted to config).
+# Keyed by target id, or MASTER_TOKEN_KEY for the Tradovate Master.
+MASTER_TOKEN_KEY = "__master__"
+tradovate_token_status_lock = threading.Lock()
+tradovate_token_status = {}  # {key: {"status", "last_renewed_at", "last_checked_at", "last_error", "token_fp"}}
+
+
+def _token_fingerprint(token: str) -> str:
+    """Short non-reversible fingerprint so status can be invalidated when the token changes."""
+    tok = (token or "").strip()
+    if not tok:
+        return ""
+    return hashlib.sha256(tok.encode("utf-8")).hexdigest()[:16]
+
+
+def record_tradovate_token_status(key: str, token: str, status: str, error: str = ""):
+    """Record token health for a target id (or MASTER_TOKEN_KEY)."""
+    if not key:
+        return
+    now = time.time()
+    with tradovate_token_status_lock:
+        entry = dict(tradovate_token_status.get(key, {}))
+        entry["status"] = status
+        entry["last_checked_at"] = now
+        entry["token_fp"] = _token_fingerprint(token)
+        if status == "active":
+            entry["last_renewed_at"] = now
+            entry["last_error"] = ""
+        else:
+            entry["last_error"] = str(error or "")[:300]
+        tradovate_token_status[key] = entry
+
+
+def get_tradovate_token_status(key: str, token: str) -> dict:
+    """Return public token status for display. Unknown if never checked or token changed since."""
+    tok = (token or "").strip()
+    if not tok:
+        return {"status": "missing", "last_renewed_at": 0.0, "last_checked_at": 0.0, "last_error": ""}
+    with tradovate_token_status_lock:
+        entry = dict(tradovate_token_status.get(key, {}))
+    if not entry or entry.get("token_fp") != _token_fingerprint(tok):
+        return {"status": "unknown", "last_renewed_at": 0.0, "last_checked_at": 0.0, "last_error": ""}
+    return {
+        "status": entry.get("status", "unknown"),
+        "last_renewed_at": float(entry.get("last_renewed_at") or 0.0),
+        "last_checked_at": float(entry.get("last_checked_at") or 0.0),
+        "last_error": entry.get("last_error", ""),
+    }
+
+
+def _is_auth_error(exc: Exception) -> bool:
+    if isinstance(exc, urllib.error.HTTPError) and exc.code in (401, 403):
+        return True
+    msg = str(exc)
+    return "401" in msg or "403" in msg or "Unauthorized" in msg
+
+
 def reset_futures_runtime_state():
     """Clear in-memory open tickets and dispatched order history (used by unit tests)."""
+    with tradovate_token_status_lock:
+        tradovate_token_status.clear()
     with lucid_lock:
         lucid_open_tickets.clear()
         target_open_tickets.clear()
@@ -268,6 +327,8 @@ def mask_futures_data(data: dict) -> dict:
             t["webhook_secret"] = "••••••••"
         t_tv = t.get("tradovate", {})
         if isinstance(t_tv, dict):
+            # Read-only health info for the Web UI (stripped again on save)
+            t["token_status"] = get_tradovate_token_status(t.get("id", ""), t_tv.get("access_token", ""))
             if t_tv.get("password"):
                 t_tv["password"] = "••••••••"
             if t_tv.get("access_token"):
@@ -279,8 +340,10 @@ def mask_futures_data(data: dict) -> dict:
     if ms.get("webhook_secret"):
         ms["webhook_secret"] = "••••••••"
     tv_m = ms.get("tradovate_master", {})
-    if isinstance(tv_m, dict) and tv_m.get("access_token"):
-        tv_m["access_token"] = "••••••••"
+    if isinstance(tv_m, dict):
+        tv_m["token_status"] = get_tradovate_token_status(MASTER_TOKEN_KEY, tv_m.get("access_token", ""))
+        if tv_m.get("access_token"):
+            tv_m["access_token"] = "••••••••"
 
     with lucid_lock:
         masked["open_tickets"] = dict(lucid_open_tickets)
@@ -1168,21 +1231,24 @@ def renew_all_tradovate_tokens_once(futures_cfg: dict, save_cfg_fn, log_fn) -> d
                 m_tok = new_tok
                 changed = True
             renewed_count += 1
+            record_tradovate_token_status(MASTER_TOKEN_KEY, m_tok, "active")
             if not tv_m.get("account_spec") or int(tv_m.get("account_id") or 0) <= 0:
                 disc = discover_tradovate_account(m_env, m_tok)
                 tv_m["account_spec"] = tv_m.get("account_spec") or disc["account_spec"]
                 tv_m["account_id"] = int(tv_m.get("account_id") or 0) or disc["account_id"]
                 changed = True
         except Exception as e:
+            record_tradovate_token_status(MASTER_TOKEN_KEY, m_tok, "expired" if _is_auth_error(e) else "error", str(e))
             log_fn("WARN", f"Tradovate Master token renewal warning: {e}")
 
-    # 2. Renew Tradovate Target tokens
+    # 2. Renew Tradovate Target tokens (each independent login is renewed and tracked separately)
     for t in cfg.get("targets", []):
         tv = t.get("tradovate", {})
         t_tok = (tv.get("access_token") or "").strip()
         if not t_tok:
             continue
         t_env = tv.get("env", "demo")
+        t_key = t.get("id", "")
         try:
             new_tok = renew_tradovate_token(t_env, t_tok)
             if new_tok and new_tok != t_tok:
@@ -1190,12 +1256,14 @@ def renew_all_tradovate_tokens_once(futures_cfg: dict, save_cfg_fn, log_fn) -> d
                 t_tok = new_tok
                 changed = True
             renewed_count += 1
+            record_tradovate_token_status(t_key, t_tok, "active")
             if not tv.get("account_spec") or int(tv.get("account_id") or 0) <= 0:
                 disc = discover_tradovate_account(t_env, t_tok)
                 tv["account_spec"] = tv.get("account_spec") or disc["account_spec"]
                 tv["account_id"] = int(tv.get("account_id") or 0) or disc["account_id"]
                 changed = True
         except Exception as e:
+            record_tradovate_token_status(t_key, t_tok, "expired" if _is_auth_error(e) else "error", str(e))
             log_fn("WARN", f"[{t.get('name', 'Target')}] Tradovate token renewal warning: {e}")
 
     if changed and save_cfg_fn:
@@ -1207,11 +1275,58 @@ def renew_all_tradovate_tokens_once(futures_cfg: dict, save_cfg_fn, log_fn) -> d
     return {"changed": changed, "renewed_count": renewed_count, "config": cfg}
 
 
+def match_tradovate_accounts_to_config(futures_cfg: dict, discovered_accounts: list) -> dict:
+    """
+    Match Tradovate accounts returned by /v1/account/list (for one login/token) against
+    configured targets and master, by numeric account_id first, then by account_spec name.
+    Returns {"target_ids": [...], "master": bool}.
+    Used so that syncing a Tradeify token only updates the Tradeify target, and an Apex token
+    only updates the Apex target.
+    """
+    ids = set()
+    names = set()
+    for a in discovered_accounts or []:
+        if not isinstance(a, dict):
+            continue
+        try:
+            a_id = int(a.get("id") or 0)
+        except (TypeError, ValueError):
+            a_id = 0
+        if a_id > 0:
+            ids.add(a_id)
+        a_name = str(a.get("name") or "").strip().lower()
+        if a_name:
+            names.add(a_name)
+
+    def _matches(tv: dict) -> bool:
+        if not isinstance(tv, dict):
+            return False
+        try:
+            cfg_id = int(tv.get("account_id") or 0)
+        except (TypeError, ValueError):
+            cfg_id = 0
+        if cfg_id > 0 and cfg_id in ids:
+            return True
+        cfg_spec = str(tv.get("account_spec") or "").strip().lower()
+        return bool(cfg_spec) and cfg_spec in names
+
+    target_ids = [
+        t.get("id") for t in (futures_cfg or {}).get("targets", [])
+        if isinstance(t, dict) and t.get("id") and _matches(t.get("tradovate", {}))
+    ]
+    tv_m = (futures_cfg or {}).get("master_source", {}).get("tradovate_master", {})
+    return {"target_ids": target_ids, "master": _matches(tv_m)}
+
+
 def start_tradovate_token_renewer(load_cfg_fn, save_cfg_fn, log_fn, interval_sec: int = 2100):
-    """Background daemon that renews Tradovate Bearer tokens every 35 minutes (2100s)."""
+    """Background daemon that renews Tradovate Bearer tokens every 35 minutes (2100s).
+    Runs one early pass shortly after startup so expired tokens (e.g. after a weekend/restart)
+    are flagged on the dashboard right away instead of 35 minutes later."""
     def _loop():
+        first = True
         while True:
-            time.sleep(max(60, interval_sec))
+            time.sleep(15 if first else max(60, interval_sec))
+            first = False
             try:
                 cfg = load_cfg_fn()
                 renew_all_tradovate_tokens_once(cfg, save_cfg_fn, log_fn)

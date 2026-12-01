@@ -854,11 +854,39 @@ let symbolsData = {};
       document.getElementById('tv-master-env').value = tvM.env || 'demo';
       document.getElementById('tv-master-acc-id').value = tvM.account_id || '';
       document.getElementById('tv-master-token').value = tvM.access_token || '';
+      const tvMStatusEl = document.getElementById('tv-master-token-status');
+      if (tvMStatusEl) tvMStatusEl.innerHTML = tvM.access_token ? renderTokenStatusBadge(tvM.token_status) : '';
       toggleTvMasterFields();
     }
 
     renderFuturesTargetsList();
     renderLucidRulesTable();
+  }
+
+  function formatTokenTime(ts) {
+    if (!ts) return '';
+    const d = new Date(Number(ts) * 1000);
+    if (isNaN(d.getTime())) return '';
+    return d.toLocaleString([], { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+  }
+
+  function renderTokenStatusBadge(ts) {
+    const st = (ts && ts.status) || 'unknown';
+    const base = 'font-size: 0.72rem; padding: 0.15rem 0.5rem;';
+    if (st === 'active') {
+      const when = formatTokenTime(ts.last_renewed_at);
+      return `<span class="badge" style="${base} background: rgba(16, 185, 129, 0.15); color: var(--success); border-color: var(--success);" title="Last renewed/synced ${escapeHtml(when)}">🟢 Token Active${when ? ' · ' + escapeHtml(when) : ''}</span>`;
+    }
+    if (st === 'expired') {
+      return `<span class="badge" style="${base} background: rgba(239, 68, 68, 0.15); color: var(--danger, #ef4444); border-color: var(--danger, #ef4444);" title="${escapeHtml(ts.last_error || '')}">🔴 Token Expired — re-sync from trader.tradovate.com</span>`;
+    }
+    if (st === 'error') {
+      return `<span class="badge" style="${base} color: #f59e0b; border-color: #f59e0b;" title="${escapeHtml(ts.last_error || '')}">🟠 Token Check Failed</span>`;
+    }
+    if (st === 'missing') {
+      return `<span class="badge" style="${base} color: var(--text-muted);">⚪ No Token</span>`;
+    }
+    return `<span class="badge" style="${base} color: var(--text-muted);" title="Not verified yet since startup / last change">⚪ Token Not Verified Yet</span>`;
   }
 
   function renderFuturesTargetsList() {
@@ -889,6 +917,7 @@ let symbolsData = {};
                 ? `<span class="badge" style="background: rgba(16, 185, 129, 0.15); color: var(--success); border-color: var(--success); font-size: 0.72rem; padding: 0.15rem 0.5rem;">🟢 ENABLED</span>`
                 : `<span class="badge" style="font-size: 0.72rem; padding: 0.15rem 0.5rem; color: var(--text-muted);">⏸️ PAUSED</span>`
               }
+              ${t.mode === 'tradovate' ? renderTokenStatusBadge(t.token_status) : ''}
             </div>
             <div style="display: flex; gap: 0.4rem;">
               <button class="btn btn-secondary btn-sm" onclick="toggleFuturesTargetStatus('${escapeJs(t.id)}')">${isEnabled ? '⏸️ Pause' : '▶️ Enable'}</button>
@@ -1044,6 +1073,9 @@ let symbolsData = {};
     showToast('Drag "🔖 ⚡ Sync Tradovate to Copier" to your browser Bookmarks Bar, then click it while on trader.tradovate.com!');
   }
 
+  // Pending token from the bookmarklet while the user picks a destination account
+  let pendingTvSync = null;
+
   async function handleIncomingTradovateTokenSync() {
     const params = new URLSearchParams(window.location.search);
     const syncToken = params.get('sync_tv_token');
@@ -1052,21 +1084,84 @@ let symbolsData = {};
     window.history.replaceState({}, document.title, window.location.pathname);
     try {
       showToast('Syncing Tradovate Bearer token from browser...');
+      // auto_match: only update the target/master that already owns this login's Account ID
       const res = await fetchJSON('/api/tradovate-sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          env,
-          access_token: syncToken,
-          apply_to_target: true,
-          apply_to_master: true
-        })
+        body: JSON.stringify({ env, access_token: syncToken, auto_match: true })
       });
-      if (res.futures) {
-        lucidData = res.futures;
-        renderLucid();
+      if (res.needs_selection) {
+        pendingTvSync = { env: res.env || env, token: syncToken };
+        openTvSyncPicker(res);
+        return;
       }
-      showToast(`⚡ Synced Tradovate Account: ${res.account_spec} (ID: ${res.account_id})!`);
+      applyTvSyncResult(res);
+    } catch (e) {
+      // handled
+    }
+  }
+
+  function applyTvSyncResult(res) {
+    if (res.futures) {
+      lucidData = res.futures;
+      renderLucid();
+    }
+    const names = (res.matched_targets || []).map(m => m.name || m.id);
+    if (res.matched_master) names.push('Master');
+    const dest = names.length ? names.join(', ') : (res.account_spec || '');
+    showToast(`⚡ Synced Tradovate token → ${dest} (${res.account_spec} · ID: ${res.account_id})`);
+  }
+
+  function openTvSyncPicker(res) {
+    const accSel = document.getElementById('tv-sync-picker-account');
+    const destSel = document.getElementById('tv-sync-picker-dest');
+    const info = document.getElementById('tv-sync-picker-info');
+    const accounts = res.accounts || [];
+    accSel.innerHTML = accounts.map(a =>
+      `<option value="${escapeHtml(String(a.id))}" ${a.id === res.account_id ? 'selected' : ''}>${escapeHtml(a.name)} (ID: ${escapeHtml(String(a.id))})${a.active === false ? ' — inactive' : ''}</option>`
+    ).join('');
+    document.getElementById('tv-sync-picker-account-group').style.display = accounts.length > 1 ? 'block' : 'none';
+
+    const targets = res.targets || [];
+    const opts = targets.map(t => {
+      const bound = t.account_spec ? ` — currently ${t.account_spec}` : ' — not bound yet';
+      return `<option value="target:${escapeHtml(t.id)}">${escapeHtml(t.name)} [${escapeHtml(t.prop_firm || 'Futures')}]${escapeHtml(bound)}</option>`;
+    });
+    opts.push('<option value="master">📡 Tradovate Master (signal source)</option>');
+    destSel.innerHTML = opts.join('');
+    // Preselect the first Tradovate target that has no account bound yet
+    const firstUnbound = targets.find(t => t.mode === 'tradovate' && !t.account_id);
+    if (firstUnbound) destSel.value = `target:${firstUnbound.id}`;
+
+    info.innerText = `This Tradovate login (${res.account_spec}, ${String(res.env || '').toUpperCase()}) does not match any saved account yet. Choose which account it belongs to — other accounts will not be touched.`;
+    document.getElementById('tv-sync-picker-modal').style.display = 'flex';
+  }
+
+  function closeTvSyncPicker() {
+    document.getElementById('tv-sync-picker-modal').style.display = 'none';
+    pendingTvSync = null;
+  }
+
+  async function confirmTvSyncPicker() {
+    if (!pendingTvSync) return closeTvSyncPicker();
+    const dest = document.getElementById('tv-sync-picker-dest').value || '';
+    const accountId = parseInt(document.getElementById('tv-sync-picker-account').value, 10) || 0;
+    const body = { env: pendingTvSync.env, access_token: pendingTvSync.token, account_id: accountId };
+    if (dest === 'master') {
+      body.apply_to_master = true;
+    } else if (dest.startsWith('target:')) {
+      body.target_id = dest.slice('target:'.length);
+    } else {
+      return;
+    }
+    try {
+      const res = await fetchJSON('/api/tradovate-sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      closeTvSyncPicker();
+      applyTvSyncResult(res);
     } catch (e) {
       // handled
     }

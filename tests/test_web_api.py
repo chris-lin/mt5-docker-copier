@@ -1046,6 +1046,169 @@ class TestWebAPI(unittest.TestCase):
             self.assertEqual(disc["account_id"], 991122)
             self.assertEqual(disc["account_spec"], "LIVE_PROP_50K")
 
+    # ---- Multi-login Tradovate token sync (e.g. Tradeify + Apex on separate logins) ----
+
+    def _post_json(self, path, payload):
+        req = urllib.request.Request(
+            f"{self.server_url}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={**self._auth_header(), "Content-Type": "application/json"},
+            method="POST"
+        )
+        with urllib.request.urlopen(req) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def _get_json(self, path):
+        req = urllib.request.Request(f"{self.server_url}{path}", headers=self._auth_header())
+        with urllib.request.urlopen(req) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def _seed_tradeify_and_apex(self):
+        import futures_copier
+        f_cfg = futures_copier.get_default_futures_config()
+        f_cfg["enabled"] = True
+        f_cfg["targets"] = [
+            {"id": "tradeify_1", "name": "Tradeify 50K", "prop_firm": "Tradeify", "enabled": True, "scale": 1.0,
+             "mode": "tradovate",
+             "tradovate": {"env": "demo", "account_spec": "TDFY50K", "account_id": 1001, "access_token": "tok_tradeify_old"}},
+            {"id": "apex_1", "name": "Apex 50K", "prop_firm": "Apex", "enabled": True, "scale": 1.0,
+             "mode": "tradovate",
+             "tradovate": {"env": "demo", "account_spec": "APEX-50K-01", "account_id": 2002, "access_token": "tok_apex_old"}},
+        ]
+        f_cfg["master_source"]["tradovate_master"] = {
+            "enabled": False, "env": "demo", "account_spec": "TDFY50K", "account_id": 1001, "access_token": "tok_tradeify_old"
+        }
+        copier_hub.save_atomic_json(copier_hub.LUCID_FILE, f_cfg, "futures_copier")
+
+    @staticmethod
+    def _fake_discover(accounts_by_token):
+        def _disc(env, token):
+            tok = str(token).strip()
+            accs = accounts_by_token.get(tok)
+            if accs is None:
+                raise ValueError("HTTP Error 401: Unauthorized (Token expired)")
+            return {
+                "account_id": accs[0]["id"], "account_spec": accs[0]["name"],
+                "resolved_env": env, "clean_token": tok,
+                "accounts": [dict(a, active=True) for a in accs],
+            }
+        return _disc
+
+    def test_tradovate_sync_auto_matches_by_account_id_for_two_independent_accounts(self):
+        from unittest.mock import patch
+        self._seed_tradeify_and_apex()
+        fake = self._fake_discover({
+            "tok_apex_new": [{"id": 2002, "name": "APEX-50K-01"}],
+            "tok_tradeify_new": [{"id": 1001, "name": "TDFY50K"}],
+        })
+        with patch.object(copier_hub, "discover_tradovate_account", side_effect=fake):
+            res = self._post_json("/api/tradovate-sync", {"env": "demo", "access_token": "tok_apex_new", "auto_match": True})
+        self.assertTrue(res["success"])
+        self.assertFalse(res["needs_selection"])
+        self.assertEqual([m["id"] for m in res["matched_targets"]], ["apex_1"])
+        self.assertFalse(res["matched_master"])
+
+        saved = copier_hub.load_lucid_data()
+        by_id = {t["id"]: t for t in saved["targets"]}
+        self.assertEqual(by_id["apex_1"]["tradovate"]["access_token"], "tok_apex_new")
+        self.assertEqual(by_id["apex_1"]["tradovate"]["account_id"], 2002)
+        # Tradeify and Master must be untouched
+        self.assertEqual(by_id["tradeify_1"]["tradovate"]["access_token"], "tok_tradeify_old")
+        self.assertEqual(saved["master_source"]["tradovate_master"]["access_token"], "tok_tradeify_old")
+
+        # Now sync Tradeify login: updates Tradeify target + Master (same account 1001), not Apex
+        with patch.object(copier_hub, "discover_tradovate_account", side_effect=fake):
+            res2 = self._post_json("/api/tradovate-sync", {"env": "demo", "access_token": "tok_tradeify_new", "auto_match": True})
+        self.assertEqual([m["id"] for m in res2["matched_targets"]], ["tradeify_1"])
+        self.assertTrue(res2["matched_master"])
+        saved = copier_hub.load_lucid_data()
+        by_id = {t["id"]: t for t in saved["targets"]}
+        self.assertEqual(by_id["tradeify_1"]["tradovate"]["access_token"], "tok_tradeify_new")
+        self.assertEqual(by_id["apex_1"]["tradovate"]["access_token"], "tok_apex_new")
+        self.assertEqual(saved["master_source"]["tradovate_master"]["access_token"], "tok_tradeify_new")
+
+        # Masked response exposes per-account status, never the token itself
+        apex_masked = next(t for t in res2["futures"]["targets"] if t["id"] == "apex_1")
+        self.assertEqual(apex_masked["token_status"]["status"], "active")
+        self.assertEqual(apex_masked["tradovate"]["access_token"], "••••••••")
+
+    def test_tradovate_sync_needs_selection_when_unmatched_multiple_targets(self):
+        from unittest.mock import patch
+        self._seed_tradeify_and_apex()
+        fake = self._fake_discover({"tok_unknown": [{"id": 9999, "name": "APEX-50K-02"}, {"id": 9998, "name": "APEX-50K-03"}]})
+        with patch.object(copier_hub, "discover_tradovate_account", side_effect=fake):
+            res = self._post_json("/api/tradovate-sync", {"env": "demo", "access_token": "tok_unknown", "auto_match": True})
+        self.assertTrue(res["needs_selection"])
+        self.assertFalse(res["persisted"])
+        self.assertEqual({t["id"] for t in res["targets"]}, {"tradeify_1", "apex_1"})
+        self.assertEqual(len(res["accounts"]), 2)
+        saved = copier_hub.load_lucid_data()
+        self.assertEqual(saved["targets"][0]["tradovate"]["access_token"], "tok_tradeify_old")
+        self.assertEqual(saved["targets"][1]["tradovate"]["access_token"], "tok_apex_old")
+
+        # User picks Apex target and the 2nd sub-account in the picker
+        with patch.object(copier_hub, "discover_tradovate_account", side_effect=fake):
+            res2 = self._post_json("/api/tradovate-sync", {
+                "env": "demo", "access_token": "tok_unknown", "target_id": "apex_1", "account_id": 9998
+            })
+        self.assertTrue(res2["persisted"])
+        saved = copier_hub.load_lucid_data()
+        apex = next(t for t in saved["targets"] if t["id"] == "apex_1")
+        self.assertEqual(apex["tradovate"]["access_token"], "tok_unknown")
+        self.assertEqual(apex["tradovate"]["account_id"], 9998)
+        self.assertEqual(apex["tradovate"]["account_spec"], "APEX-50K-03")
+        self.assertEqual(saved["targets"][0]["tradovate"]["access_token"], "tok_tradeify_old")
+
+    def test_tradovate_token_status_tracks_active_and_expired(self):
+        import futures_copier
+        from unittest.mock import patch
+        self._seed_tradeify_and_apex()
+
+        def fake_renew(env, token):
+            if token == "tok_apex_old":
+                raise urllib.error.HTTPError("https://demo.tradovateapi.com/v1/auth/renewaccesstoken", 401, "Unauthorized", {}, None)
+            return token + "_renewed"
+
+        # Before any check: unknown
+        masked = self._get_json("/api/futures")
+        self.assertEqual({t["id"]: t["token_status"]["status"] for t in masked["targets"]},
+                         {"tradeify_1": "unknown", "apex_1": "unknown"})
+
+        with patch.object(futures_copier, "renew_tradovate_token", side_effect=fake_renew):
+            res = futures_copier.renew_all_tradovate_tokens_once(
+                copier_hub.load_lucid_data(),
+                lambda c: copier_hub.save_atomic_json(copier_hub.LUCID_FILE, c, "futures_copier"),
+                copier_hub.log_event
+            )
+        self.assertTrue(res["changed"])
+
+        masked = self._get_json("/api/futures")
+        st = {t["id"]: t["token_status"] for t in masked["targets"]}
+        self.assertEqual(st["tradeify_1"]["status"], "active")
+        self.assertGreater(st["tradeify_1"]["last_renewed_at"], 0)
+        self.assertEqual(st["apex_1"]["status"], "expired")
+        self.assertEqual(masked["master_source"]["tradovate_master"]["token_status"]["status"], "active")
+        # Renewed tokens persisted for Tradeify; expired Apex token left as-is
+        saved = copier_hub.load_lucid_data()
+        self.assertEqual(saved["targets"][0]["tradovate"]["access_token"], "tok_tradeify_old_renewed")
+        self.assertEqual(saved["targets"][1]["tradovate"]["access_token"], "tok_apex_old")
+        # token_status is transient and must never be written to the config file
+        self.assertNotIn("token_status", saved["targets"][0])
+
+        # Pasting a new Apex token resets status to "unknown" until verified
+        cfg = copier_hub.load_lucid_data()
+        cfg["targets"][1]["tradovate"]["access_token"] = "tok_apex_fresh"
+        copier_hub.save_atomic_json(copier_hub.LUCID_FILE, cfg, "futures_copier")
+        masked = self._get_json("/api/futures")
+        self.assertEqual(next(t for t in masked["targets"] if t["id"] == "apex_1")["token_status"]["status"], "unknown")
+
+        # Saving the masked payload back via POST /api/futures must not persist token_status
+        self._post_json("/api/futures", masked)
+        saved = copier_hub.load_lucid_data()
+        self.assertNotIn("token_status", saved["targets"][1])
+        self.assertNotIn("token_status", saved["master_source"]["tradovate_master"])
+        self.assertEqual(saved["targets"][1]["tradovate"]["access_token"], "tok_apex_fresh")
+
     def test_tradovate_websocket_realtime_position_props_stream(self):
         import futures_copier
 

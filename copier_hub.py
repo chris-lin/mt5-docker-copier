@@ -32,6 +32,9 @@ from futures_copier import (
     renew_tradovate_token,
     renew_all_tradovate_tokens_once,
     start_tradovate_token_renewer,
+    match_tradovate_accounts_to_config,
+    record_tradovate_token_status,
+    MASTER_TOKEN_KEY,
     dispatch_futures_order,
     apply_master_webhook_signal,
     start_tradovate_master_poller,
@@ -1502,6 +1505,7 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             target_id = str(req_data.get("target_id") or "").strip()
             apply_to_master = bool(req_data.get("apply_to_master", False))
             apply_to_target = bool(req_data.get("apply_to_target", False))
+            auto_match = bool(req_data.get("auto_match", False))
             raw_token = str(req_data.get("access_token") or "").strip()
 
             # Resolve existing token if masked placeholder was passed
@@ -1522,6 +1526,8 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             try:
                 disc = discover_tradovate_account(env, raw_token)
             except Exception as e:
+                if target_id and "Unauthorized" in str(e):
+                    record_tradovate_token_status(target_id, raw_token, "expired", str(e))
                 self.send_json(400, {"success": False, "error": f"Failed to verify Tradovate token: {e}"})
                 return
 
@@ -1530,38 +1536,108 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             resolved_env = disc.get("resolved_env") or env
             clean_tok = disc.get("clean_token") or raw_token
             persisted = False
+            matched_targets = []
+            matched_master = False
+            disc_accounts = disc.get("accounts") or []
 
-            if apply_to_master:
-                tv_m = cur_cfg.setdefault("master_source", {}).setdefault("tradovate_master", {})
-                tv_m["env"] = resolved_env
-                tv_m["access_token"] = clean_tok
-                tv_m["account_id"] = acc_id
-                tv_m["account_spec"] = acc_spec
-                tv_m.setdefault("enabled", False)
-                persisted = True
+            # Optional explicit sub-account choice (one login can hold several accounts)
+            try:
+                req_acc_id = int(req_data.get("account_id") or 0)
+            except (TypeError, ValueError):
+                req_acc_id = 0
+            if req_acc_id > 0:
+                chosen = next((a for a in disc_accounts if int(a.get("id") or 0) == req_acc_id), None)
+                if chosen:
+                    acc_id = req_acc_id
+                    acc_spec = chosen.get("name") or acc_spec
 
-            if apply_to_target or target_id:
-                targets = cur_cfg.setdefault("targets", [])
-                t_obj = next((t for t in targets if t.get("id") == target_id), None)
-                if not t_obj and apply_to_target:
-                    # Find first Tradeify or Tradovate target, or create one
-                    t_obj = next((t for t in targets if t.get("prop_firm") == "Tradeify" or t.get("mode") == "tradovate"), None)
-                    if not t_obj and targets:
-                        t_obj = targets[0]
-                if t_obj:
-                    t_obj["mode"] = "tradovate"
-                    tv_obj = t_obj.setdefault("tradovate", {})
-                    tv_obj["env"] = resolved_env
-                    tv_obj["access_token"] = clean_tok
-                    tv_obj["account_id"] = acc_id
-                    tv_obj["account_spec"] = acc_spec
+            def _bind(tv_obj: dict, keep_existing_account: bool):
+                """Write token/env; keep the target's own account binding when it was matched."""
+                tv_obj["env"] = resolved_env
+                tv_obj["access_token"] = clean_tok
+                if keep_existing_account:
+                    cur_id = int(tv_obj.get("account_id") or 0)
+                    cur_spec = str(tv_obj.get("account_spec") or "").strip().lower()
+                    hit = next((a for a in disc_accounts if cur_id > 0 and int(a.get("id") or 0) == cur_id), None) \
+                        or next((a for a in disc_accounts if cur_spec and str(a.get("name") or "").strip().lower() == cur_spec), None)
+                    if hit:
+                        tv_obj["account_id"] = int(hit.get("id") or 0)
+                        tv_obj["account_spec"] = str(hit.get("name") or "").strip()
+                        return
+                tv_obj["account_id"] = acc_id
+                tv_obj["account_spec"] = acc_spec
+
+            if auto_match and not target_id:
+                # Bookmarklet flow: only update the target(s)/master that already own this login's account
+                match = match_tradovate_accounts_to_config(cur_cfg, disc_accounts)
+                for t_obj in cur_cfg.get("targets", []):
+                    if t_obj.get("id") in match["target_ids"]:
+                        t_obj["mode"] = "tradovate"
+                        _bind(t_obj.setdefault("tradovate", {}), keep_existing_account=True)
+                        record_tradovate_token_status(t_obj.get("id"), clean_tok, "active")
+                        matched_targets.append({"id": t_obj.get("id"), "name": t_obj.get("name", "")})
+                        persisted = True
+                if match["master"]:
+                    tv_m = cur_cfg.setdefault("master_source", {}).setdefault("tradovate_master", {})
+                    _bind(tv_m, keep_existing_account=True)
+                    tv_m.setdefault("enabled", False)
+                    record_tradovate_token_status(MASTER_TOKEN_KEY, clean_tok, "active")
+                    matched_master = True
                     persisted = True
+
+                if not persisted:
+                    # Unknown account: never silently overwrite another login — ask the user
+                    self.send_json(200, {
+                        "success": True,
+                        "needs_selection": True,
+                        "env": resolved_env,
+                        "account_id": acc_id,
+                        "account_spec": acc_spec,
+                        "accounts": disc_accounts,
+                        "targets": [
+                            {
+                                "id": t.get("id"),
+                                "name": t.get("name", ""),
+                                "prop_firm": t.get("prop_firm", ""),
+                                "mode": t.get("mode", "webhook"),
+                                "account_spec": (t.get("tradovate") or {}).get("account_spec", ""),
+                                "account_id": (t.get("tradovate") or {}).get("account_id", 0)
+                            }
+                            for t in cur_cfg.get("targets", []) if isinstance(t, dict)
+                        ],
+                        "persisted": False
+                    })
+                    return
+            else:
+                if apply_to_master:
+                    tv_m = cur_cfg.setdefault("master_source", {}).setdefault("tradovate_master", {})
+                    _bind(tv_m, keep_existing_account=False)
+                    tv_m.setdefault("enabled", False)
+                    record_tradovate_token_status(MASTER_TOKEN_KEY, clean_tok, "active")
+                    matched_master = True
+                    persisted = True
+
+                if apply_to_target or target_id:
+                    targets = cur_cfg.setdefault("targets", [])
+                    t_obj = next((t for t in targets if t.get("id") == target_id), None)
+                    if not t_obj and apply_to_target:
+                        # Find first Tradeify or Tradovate target, or create one
+                        t_obj = next((t for t in targets if t.get("prop_firm") == "Tradeify" or t.get("mode") == "tradovate"), None)
+                        if not t_obj and targets:
+                            t_obj = targets[0]
+                    if t_obj:
+                        t_obj["mode"] = "tradovate"
+                        _bind(t_obj.setdefault("tradovate", {}), keep_existing_account=False)
+                        record_tradovate_token_status(t_obj.get("id"), clean_tok, "active")
+                        matched_targets.append({"id": t_obj.get("id"), "name": t_obj.get("name", "")})
+                        persisted = True
 
             if persisted:
                 if cur_cfg.get("targets"):
                     cur_cfg["tradovate"] = dict(cur_cfg["targets"][0].get("tradovate", {}))
                 save_atomic_json(LUCID_FILE, cur_cfg, "futures_copier")
-                log_event("FUTURES", f"Synced Tradovate account '{acc_spec}' (ID: {acc_id}, env={resolved_env})")
+                synced_names = ", ".join([m["name"] or m["id"] for m in matched_targets] + (["Master"] if matched_master else []))
+                log_event("FUTURES", f"Synced Tradovate account '{acc_spec}' (ID: {acc_id}, env={resolved_env}) -> {synced_names or 'n/a'}")
 
             masked = mask_futures_data(cur_cfg)
             self.send_json(200, {
@@ -1571,6 +1647,9 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                 "account_spec": acc_spec,
                 "accounts": disc["accounts"],
                 "persisted": persisted,
+                "needs_selection": False,
+                "matched_targets": matched_targets,
+                "matched_master": matched_master,
                 "futures": masked
             })
             return
