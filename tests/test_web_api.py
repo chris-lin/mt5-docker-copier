@@ -1291,6 +1291,15 @@ class TestWebAPI(unittest.TestCase):
         self.assertEqual(ui_map["MNQ"], {"contract": "MNQH7", "source": "tradovate_api"})
         self.assertEqual(ui_map["MNQ1!"], {"contract": "MNQH7", "source": "tradovate_api"})
 
+        # Regression: COMEX Gold MGCZ6 stays isFront=True after Nov 30 First Notice Date until late Dec expiry.
+        # Must NOT roll backwards behind the roll calendar (MGCG7) even when Tradovate marks MGCZ6 as isFront!
+        with patch.object(futures_copier, "fetch_tradovate_front_month_info",
+                          return_value={"front": "MGCZ6", "names": ["MGCZ6", "MGCG7", "MGCJ7"]}), \
+             patch.object(futures_copier, "resolve_front_month_calendar", return_value="MGCG7"):
+            futures_copier.refresh_tradovate_contract_list("MGC", cfg)
+            res_gold = futures_copier.resolve_active_futures_symbol("MGC", cfg, allow_network=False)
+            self.assertEqual((res_gold["symbol"], res_gold["source"]), ("MGCG7", "calendar+tradovate"))
+
         # When /contractMaturity/items has no isFront, listed names still validate/override calendar
         with patch.object(futures_copier, "fetch_tradovate_front_month_info",
                           return_value={"front": "", "names": ["MGCJ7", "MGCM7"]}):

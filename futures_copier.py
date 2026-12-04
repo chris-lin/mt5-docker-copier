@@ -315,24 +315,30 @@ def resolve_active_futures_symbol(symbol: str, futures_cfg: dict = None, today=N
             with front_month_lock:
                 cached = dict(tradovate_front_month_cache.get(root) or {})
 
-    # Tier 1: Official Tradovate isFront designation
-    if cached.get("front") and today is None:
-        return {"symbol": cached["front"], "auto": True, "root": root, "source": "tradovate_api"}
-
-    # Tier 2: Roll calendar (+ confirmation against Tradovate listed contracts if cached)
+    # Compute roll-calendar contract first (accounts for COMEX Gold First Notice Date, CME roll windows, etc.)
     contract = resolve_front_month_calendar(root, today=today)
     source = "calendar"
+    ref_year = (today.year if today else time.gmtime().tm_year)
+    cal_key = _contract_sort_key(contract, root, ref_year) if contract else None
+
+    # Tier 1: Official Tradovate isFront designation — only accept if it is NOT behind the roll calendar
+    # (e.g. COMEX Gold MGCZ6 stays isFront=True until late Dec expiration even after Nov 30 First Notice Date)
+    tv_front = cached.get("front") or ""
+    if tv_front and today is None:
+        tv_key = _contract_sort_key(tv_front, root, ref_year)
+        if tv_key and (cal_key is None or tv_key >= cal_key):
+            return {"symbol": tv_front, "auto": True, "root": root, "source": "tradovate_api"}
+
+    # Tier 2: Roll calendar (+ confirmation against Tradovate listed contracts if cached)
     names = cached.get("names") or []
     if names:
         if contract in names:
             source = "calendar+tradovate"
         else:
-            ref_year = (today.year if today else time.gmtime().tm_year)
-            want = _contract_sort_key(contract, root, ref_year)
             keyed = sorted(
                 (k, n) for n in names for k in [_contract_sort_key(n, root, ref_year)] if k
             )
-            later = [n for k, n in keyed if want is None or k >= want]
+            later = [n for k, n in keyed if cal_key is None or k >= cal_key]
             if later or keyed:
                 contract = (later or [keyed[-1][1]])[0]
                 source = "tradovate"
