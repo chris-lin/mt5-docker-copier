@@ -944,9 +944,9 @@ class TestWebAPI(unittest.TestCase):
             with copier_hub.lucid_lock:
                 fut_dispatched = list(copier_hub.futures_dispatched_orders)
             self.assertEqual(len(fut_dispatched), 2)
-            self.assertEqual(fut_dispatched[0]["symbol"], "MGCZ6")
+            self.assertEqual(fut_dispatched[0]["symbol"], futures_copier.resolve_front_month_calendar("MGC"))
             self.assertEqual(fut_dispatched[0]["quantity"], 2)  # 0.80 * 2.5 = 2 contracts
-            self.assertEqual(fut_dispatched[1]["symbol"], "MNQZ6")
+            self.assertEqual(fut_dispatched[1]["symbol"], futures_copier.resolve_front_month_calendar("MNQ"))
             self.assertEqual(fut_dispatched[1]["quantity"], 3)  # 0.30 * 10.0 = 3 contracts
 
             # ROUTE 3 (Tradovate Master WebSocket Stream -> MT5 FTMO)
@@ -1208,6 +1208,148 @@ class TestWebAPI(unittest.TestCase):
         self.assertNotIn("token_status", saved["targets"][1])
         self.assertNotIn("token_status", saved["master_source"]["tradovate_master"])
         self.assertEqual(saved["targets"][1]["tradovate"]["access_token"], "tok_apex_fresh")
+
+    def test_auto_front_month_roll_calendar(self):
+        import datetime
+        import futures_copier
+        cal = futures_copier.resolve_front_month_calendar
+        D = datetime.date.fromisoformat
+        # Equity index: rolls 8 days before the 3rd-Friday expiry (Dec 2026 expiry = Dec 18 -> roll Dec 10)
+        self.assertEqual(cal("MNQ", D("2026-12-09")), "MNQZ6")
+        self.assertEqual(cal("MNQ", D("2026-12-10")), "MNQH7")
+        self.assertEqual(cal("ES", D("2027-03-11")), "ESM7")
+        # Gold: rolls ~4 days before first notice day (end of the month before delivery)
+        self.assertEqual(cal("MGC", D("2026-11-25")), "MGCZ6")
+        self.assertEqual(cal("MGC", D("2026-11-26")), "MGCG7")
+        self.assertEqual(cal("MGC", D("2026-12-28")), "MGCG7")
+        self.assertEqual(cal("GC", D("2027-01-27")), "GCJ7")
+        # Bitcoin: monthly, rolls 3 days before the last-Friday expiry (Dec 2026 = Dec 25)
+        self.assertEqual(cal("MBT", D("2026-12-21")), "MBTZ6")
+        self.assertEqual(cal("MBT", D("2026-12-22")), "MBTF7")
+
+        # Auto tickers vs fixed contracts
+        r = futures_copier.resolve_active_futures_symbol
+        self.assertTrue(r("MNQ1!", None, today=D("2026-12-02"))["auto"])
+        self.assertEqual(r("MNQ1!", None, today=D("2026-12-02"))["symbol"], "MNQZ6")
+        self.assertEqual(r("mgc", None, today=D("2026-12-02"))["symbol"], "MGCG7")
+        self.assertEqual(r("MGCZ6", None), {"symbol": "MGCZ6", "auto": False, "source": "fixed"})
+        self.assertFalse(r("XAUUSD", None)["auto"])
+
+    def test_auto_front_month_resolves_via_tradovate_is_front(self):
+        import datetime
+        import futures_copier
+        from unittest.mock import patch, MagicMock
+        futures_copier.reset_futures_runtime_state()
+        cfg = {
+            "enabled": True,
+            "targets": [{"id": "t1", "enabled": True, "mode": "tradovate",
+                         "tradovate": {"env": "demo", "access_token": "tok_x"}}],
+            "whitelist_rules": {
+                "NAS100.r": {"target_symbol": "MNQ", "sizing_mode": "multiplier", "multiplier": 10.0,
+                             "fixed_contracts": 1, "min_contracts": 1, "max_contracts": 20},
+                "NAS100": {"target_symbol": "MNQ1!", "sizing_mode": "fixed", "fixed_contracts": 2,
+                           "multiplier": 10.0, "min_contracts": 1, "max_contracts": 20},
+                "PINNED": {"target_symbol": "MNQZ6", "sizing_mode": "fixed", "fixed_contracts": 1,
+                           "multiplier": 1.0, "min_contracts": 1, "max_contracts": 20},
+            }
+        }
+        D = datetime.date.fromisoformat
+
+        def fake_tv_urlopen(req, timeout=5):
+            url = req.full_url
+            resp = MagicMock()
+            resp.status = 200
+            resp.__enter__.return_value = resp
+            if "/contract/suggest?t=MNQ" in url:
+                resp.read.return_value = json.dumps([
+                    {"id": 101, "name": "MNQZ6", "contractMaturityId": 501, "status": "Verified"},
+                    {"id": 102, "name": "MNQH7", "contractMaturityId": 502, "status": "Verified"},
+                ]).encode("utf-8")
+            elif "/contractMaturity/items?ids=501,502" in url:
+                # Tradovate flags MNQH7 as the official front month even though MNQZ6 appears first
+                resp.read.return_value = json.dumps([
+                    {"id": 501, "isFront": False},
+                    {"id": 502, "isFront": True},
+                ]).encode("utf-8")
+            else:
+                raise AssertionError(f"Unexpected URL: {url}")
+            return resp
+
+        with patch("urllib.request.urlopen", side_effect=fake_tv_urlopen) as m_open:
+            sym1, qty1 = futures_copier.calculate_futures_order("NAS100.r", 0.3, cfg)
+            sym2, qty2 = futures_copier.calculate_futures_order("NAS100", 1.0, cfg)
+            sym3, qty3 = futures_copier.calculate_futures_order("PINNED", 1.0, cfg)
+            # Cached after first lookup: only 2 HTTP calls total (/contract/suggest + /contractMaturity/items)
+            self.assertEqual(m_open.call_count, 2)
+
+        self.assertEqual((sym1, qty1), ("MNQH7", 3))
+        self.assertEqual((sym2, qty2), ("MNQH7", 2))
+        self.assertEqual((sym3, qty3), ("MNQZ6", 1))
+
+        # UI resolved_contracts reflects 'tradovate_api' from cache without extra HTTP calls
+        ui_map = futures_copier.get_resolved_whitelist_contracts(cfg)
+        self.assertEqual(ui_map["MNQ"], {"contract": "MNQH7", "source": "tradovate_api"})
+        self.assertEqual(ui_map["MNQ1!"], {"contract": "MNQH7", "source": "tradovate_api"})
+
+        # When /contractMaturity/items has no isFront, listed names still validate/override calendar
+        with patch.object(futures_copier, "fetch_tradovate_front_month_info",
+                          return_value={"front": "", "names": ["MGCJ7", "MGCM7"]}):
+            futures_copier.refresh_tradovate_contract_list("MGC", cfg)
+        res = futures_copier.resolve_active_futures_symbol("MGC", cfg, today=D("2026-12-02"), allow_network=False)
+        self.assertEqual((res["symbol"], res["source"]), ("MGCJ7", "tradovate"))
+
+        # API failure: keep the calendar answer, never raise
+        futures_copier.reset_futures_runtime_state()
+        with patch.object(futures_copier, "fetch_tradovate_front_month_info", side_effect=OSError("down")):
+            self.assertFalse(futures_copier.refresh_tradovate_contract_list("MNQ", cfg))
+            sym_fb, _ = futures_copier.calculate_futures_order("NAS100.r", 0.2, cfg)
+            self.assertEqual(sym_fb, futures_copier.resolve_front_month_calendar("MNQ"))
+
+        # No token at all: no lookup attempted
+        with patch.object(futures_copier, "fetch_tradovate_front_month_info") as m2:
+            self.assertFalse(futures_copier.refresh_tradovate_contract_list("MNQ", {"targets": []}))
+            m2.assert_not_called()
+        futures_copier.reset_futures_runtime_state()
+
+    def test_auto_front_month_orders_and_close_keeps_opened_contract(self):
+        import futures_copier
+        from unittest.mock import patch
+        futures_copier.reset_futures_runtime_state()
+        payload = {
+            "enabled": True,
+            "targets": [{"id": "lucid_1", "name": "Lucid", "prop_firm": "Lucid Trading", "enabled": True,
+                         "scale": 1.0, "mode": "webhook", "webhook_url": ""}],
+            "master_source": {"mode": "hybrid", "webhook_secret": "fm_secret"},
+            "whitelist_rules": {
+                "NAS100.r": {"target_symbol": "MNQ", "sizing_mode": "fixed", "fixed_contracts": 1,
+                             "multiplier": 1.0, "min_contracts": 1, "max_contracts": 5}
+            }
+        }
+        res = self._post_json("/api/futures", payload)
+        self.assertTrue(res["success"])
+        self.assertEqual(res["futures"]["whitelist_rules"]["NAS100.r"]["target_symbol"], "MNQ")
+
+        def hook(body):
+            return self._post_json("/api/master-webhook", dict(body, secret="fm_secret"))
+
+        # Open while the front month is Z6
+        with patch.object(futures_copier, "resolve_front_month_calendar", return_value="MNQZ6"):
+            hook({"symbol": "NAS100.r", "action": "buy", "quantity": 1, "ticket": 77001})
+            masked = self._get_json("/api/futures")
+            self.assertEqual(masked["resolved_contracts"]["MNQ"]["contract"], "MNQZ6")
+        # Contract rolls to H7 while the position is open: the close must still hit Z6, new opens use H7
+        with patch.object(futures_copier, "resolve_front_month_calendar", return_value="MNQH7"):
+            hook({"symbol": "NAS100.r", "action": "close", "ticket": 77001})
+            hook({"symbol": "NAS100.r", "action": "buy", "quantity": 1, "ticket": 77002})
+
+        with copier_hub.lucid_lock:
+            orders = [(o["event"], o["symbol"]) for o in copier_hub.futures_dispatched_orders]
+        self.assertEqual(orders, [("OPEN", "MNQZ6"), ("CLOSE", "MNQZ6"), ("OPEN", "MNQH7")])
+
+        # resolved_contracts is read-only and never persisted
+        self._post_json("/api/futures", self._get_json("/api/futures"))
+        self.assertNotIn("resolved_contracts", copier_hub.load_lucid_data())
+        futures_copier.reset_futures_runtime_state()
 
     def test_tradovate_websocket_realtime_position_props_stream(self):
         import futures_copier

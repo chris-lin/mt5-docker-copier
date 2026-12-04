@@ -8,6 +8,7 @@ import ssl
 import struct
 import threading
 import time
+import urllib.parse
 import urllib.request
 import urllib.error
 from collections import deque
@@ -42,6 +43,323 @@ def extract_futures_root(symbol: str) -> str:
     if s in DEFAULT_FUTURES_ROOT_MAP:
         return s
     return ""
+
+
+# ---------------------------------------------------------------------------
+# Automatic front-month (rollover) resolution
+# ---------------------------------------------------------------------------
+# A whitelist target_symbol may be a root ("MNQ") or continuous ticker ("MNQ1!") instead of a
+# dated contract ("MNQZ6"). It is resolved to the currently traded contract at order time:
+#   1. A roll calendar picks the liquid contract (volume rolls happen before expiry).
+#   2. When a Tradovate token is available, the contract list from /contract/suggest
+#      confirms the contract is listed (cached, refreshed in the background).
+MONTH_CODES = "FGHJKMNQUVXZ"
+_DATED_CONTRACT_RE = re.compile(r"^([A-Z0-9]{2,4}?)([FGHJKMNQUVXZ])(\d{1,2})$")
+_CONTINUOUS_RE = re.compile(r"^([A-Z0-9]{2,4}?)1!$")
+
+# Roll schedule per root: "quarterly" (equity index), "gold" (G/J/M/Q/V/Z), "monthly" (bitcoin)
+_ROLL_SCHEDULE = {
+    "MNQ": "quarterly", "NQ": "quarterly", "MES": "quarterly", "ES": "quarterly",
+    "MYM": "quarterly", "YM": "quarterly",
+    "MGC": "gold", "GC": "gold",
+    "MBT": "monthly", "BTC": "monthly",
+}
+_SCHEDULE_MONTHS = {
+    "quarterly": [3, 6, 9, 12],
+    "gold": [2, 4, 6, 8, 10, 12],
+    "monthly": list(range(1, 13)),
+}
+
+FRONT_MONTH_LIST_TTL_SEC = 6 * 3600
+FRONT_MONTH_FAIL_TTL_SEC = 300
+front_month_lock = threading.Lock()
+tradovate_front_month_cache = {}   # {root: {"front": str, "names": [..], "fetched_at": ts, "token_fp": str, "failed": bool}}
+tradovate_contract_list_cache = tradovate_front_month_cache  # backward-compatible alias
+
+
+def _nth_weekday(year: int, month: int, weekday: int, n: int):
+    import datetime as _dt
+    d = _dt.date(year, month, 1)
+    offset = (weekday - d.weekday()) % 7
+    return d + _dt.timedelta(days=offset + 7 * (n - 1))
+
+
+def _last_weekday(year: int, month: int, weekday: int):
+    import calendar as _cal
+    import datetime as _dt
+    last = _dt.date(year, month, _cal.monthrange(year, month)[1])
+    return last - _dt.timedelta(days=(last.weekday() - weekday) % 7)
+
+
+def _roll_date(schedule: str, year: int, month: int):
+    """Date on/after which the contract (year, month) is no longer the traded front month."""
+    import calendar as _cal
+    import datetime as _dt
+    if schedule == "quarterly":
+        # CME equity index roll: 8 days before expiry (3rd Friday of the contract month)
+        return _nth_weekday(year, month, 4, 3) - _dt.timedelta(days=8)
+    if schedule == "gold":
+        # COMEX gold: roll ~4 days before first notice day (end of the month before delivery)
+        py, pm = (year - 1, 12) if month == 1 else (year, month - 1)
+        return _dt.date(py, pm, _cal.monthrange(py, pm)[1]) - _dt.timedelta(days=4)
+    # CME bitcoin: monthly, expires last Friday of the contract month; roll 3 days before
+    return _last_weekday(year, month, 4) - _dt.timedelta(days=3)
+
+
+def _contract_name(root: str, year: int, month: int) -> str:
+    return f"{root}{MONTH_CODES[month - 1]}{year % 10}"
+
+
+def _contract_sort_key(name: str, root: str, ref_year: int):
+    m = _DATED_CONTRACT_RE.match(name)
+    if not m or m.group(1) != root:
+        return None
+    month = MONTH_CODES.index(m.group(2)) + 1
+    digits = m.group(3)
+    if len(digits) == 2:
+        year = 2000 + int(digits)
+    else:
+        year = ref_year - (ref_year % 10) + int(digits)
+        if year < ref_year - 1:
+            year += 10
+    return (year, month)
+
+
+def resolve_front_month_calendar(root: str, today=None) -> str:
+    """Return the liquid front-month contract for a root using its roll calendar (e.g. 'MNQ' -> 'MNQZ6')."""
+    import datetime as _dt
+    root = (root or "").strip().upper()
+    schedule = _ROLL_SCHEDULE.get(root)
+    if not schedule:
+        return ""
+    if today is None:
+        # Futures trade on US Central time; UTC-6 is close enough for a date-level decision
+        today = (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(hours=6)).date()
+    months = _SCHEDULE_MONTHS[schedule]
+    year = today.year
+    for _ in range(3):
+        for month in months:
+            if today < _roll_date(schedule, year, month):
+                return _contract_name(root, year, month)
+        year += 1
+    return ""
+
+
+def _pick_tradovate_token(futures_cfg: dict):
+    """Return (env, token) from any configured Tradovate login (enabled targets first, then other targets, then Master)."""
+    cfg = futures_cfg or {}
+    targets = [t for t in (cfg.get("targets") or []) if isinstance(t, dict)]
+    candidates = [t.get("tradovate") or {} for t in targets if t.get("enabled", True)]
+    candidates += [t.get("tradovate") or {} for t in targets if not t.get("enabled", True)]
+    candidates.append((cfg.get("master_source") or {}).get("tradovate_master") or {})
+    candidates.append(cfg.get("tradovate") or {})
+    for tv in candidates:
+        tok = (tv.get("access_token") or "").strip() if isinstance(tv, dict) else ""
+        if tok and tok != "••••••••":
+            return tv.get("env", "demo"), tok
+    return None, None
+
+
+def fetch_tradovate_front_month_info(root: str, env: str, token: str) -> dict:
+    """
+    Query Tradovate /v1/contract/suggest and /v1/contractMaturity/items to find:
+      - 'front': exact contract flagged with isFront == True by Tradovate (or '' if none flagged)
+      - 'names': all active dated contracts for this root in Tradovate suggest order
+    """
+    clean_tok = sanitize_tradovate_token(token)
+    base_url = "https://live.tradovateapi.com/v1" if env == "live" else "https://demo.tradovateapi.com/v1"
+    headers = {"Authorization": f"Bearer {clean_tok}", "Accept": "application/json"}
+    req = urllib.request.Request(
+        f"{base_url}/contract/suggest?t={urllib.parse.quote(root)}&l=12",
+        headers=headers,
+        method="GET"
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
+    candidates = []
+    names = []
+    direct_front = ""
+    for c in data if isinstance(data, list) else []:
+        if not isinstance(c, dict):
+            continue
+        name = str(c.get("name") or "").strip().upper()
+        m = _DATED_CONTRACT_RE.match(name)
+        if not m or m.group(1) != root:
+            continue
+        if str(c.get("status") or "").lower() in ("expired", "inactive"):
+            continue
+        names.append(name)
+        candidates.append(c)
+        if not direct_front and c.get("isFront") is True:
+            direct_front = name
+
+    front = direct_front
+    maturity_to_name = {}
+    for c in candidates:
+        try:
+            m_id = int(c.get("contractMaturityId") or 0)
+        except (TypeError, ValueError):
+            m_id = 0
+        if m_id > 0 and m_id not in maturity_to_name:
+            maturity_to_name[m_id] = str(c.get("name") or "").strip().upper()
+
+    if not front and maturity_to_name:
+        ids_param = ",".join(str(i) for i in maturity_to_name.keys())
+        m_req = urllib.request.Request(
+            f"{base_url}/contractMaturity/items?ids={urllib.parse.quote(ids_param, safe=',')}",
+            headers=headers,
+            method="GET"
+        )
+        try:
+            with urllib.request.urlopen(m_req, timeout=5) as m_resp:
+                m_items = json.loads(m_resp.read().decode("utf-8"))
+            for item in m_items if isinstance(m_items, list) else []:
+                if isinstance(item, dict) and item.get("isFront") is True:
+                    hit_name = maturity_to_name.get(int(item.get("id") or 0))
+                    if hit_name:
+                        front = hit_name
+                        break
+        except Exception:
+            # If /contractMaturity/items fails, still keep 'names' from /contract/suggest
+            pass
+
+    return {"front": front, "names": names}
+
+
+def fetch_tradovate_contract_names(root: str, env: str, token: str) -> list:
+    """Backward-compatible helper returning listed contract names from Tradovate."""
+    return fetch_tradovate_front_month_info(root, env, token)["names"]
+
+
+def resolve_front_month_via_tradovate(root: str, futures_cfg: dict, log_fn=None) -> str:
+    """
+    Resolve the active front-month contract for `root` via Tradovate's official API
+    (/contract/suggest + /contractMaturity/items isFront), updating `tradovate_front_month_cache`.
+    Returns the front-month contract ticker (e.g. 'MNQH7') or '' if unavailable.
+    """
+    root = (root or "").strip().upper()
+    if not root:
+        return ""
+    env, tok = _pick_tradovate_token(futures_cfg)
+    if not tok:
+        return ""
+    tok_fp = _token_fingerprint(tok)
+    try:
+        info = fetch_tradovate_front_month_info(root, env, tok)
+    except Exception as e:
+        with front_month_lock:
+            tradovate_front_month_cache[root] = {
+                "front": "", "names": [], "fetched_at": time.time(), "token_fp": tok_fp, "failed": True
+            }
+        if log_fn:
+            log_fn("WARN", f"Front-month lookup for {root} via Tradovate failed (using roll calendar): {e}")
+        return ""
+
+    front = info.get("front") or ""
+    names = info.get("names") or []
+    if not front and not names:
+        with front_month_lock:
+            tradovate_front_month_cache[root] = {
+                "front": "", "names": [], "fetched_at": time.time(), "token_fp": tok_fp, "failed": True
+            }
+        return ""
+
+    with front_month_lock:
+        tradovate_front_month_cache[root] = {
+            "front": front, "names": names, "fetched_at": time.time(), "token_fp": tok_fp, "failed": False
+        }
+    return front or (names[0] if names else "")
+
+
+def refresh_tradovate_contract_list(root: str, futures_cfg: dict, log_fn=None) -> bool:
+    """Fetch and cache the front-month / listed contracts for a root. Returns True on success."""
+    return bool(resolve_front_month_via_tradovate(root, futures_cfg, log_fn=log_fn))
+
+
+def auto_futures_root(symbol: str) -> str:
+    """Return the root if symbol is an auto-rollover ticker ('MNQ', 'MNQ1!'), else ''."""
+    s = (symbol or "").strip().upper()
+    if s in _ROLL_SCHEDULE:
+        return s
+    m = _CONTINUOUS_RE.match(s)
+    if m and m.group(1) in _ROLL_SCHEDULE:
+        return m.group(1)
+    return ""
+
+
+def resolve_active_futures_symbol(symbol: str, futures_cfg: dict = None, today=None, allow_network: bool = True) -> dict:
+    """
+    Resolve a whitelist target symbol to a tradable dated contract.
+    Dated contracts ('MNQZ6') pass through unchanged; 'MNQ' / 'MNQ1!' resolve to the current front month:
+      1. Primary: Tradovate API (/contract/suggest + /contractMaturity/items isFront == True), cached for 6h.
+      2. Fallback: CME/COMEX roll calendar (validated against Tradovate listed names when available).
+    """
+    raw = (symbol or "").strip()
+    root = auto_futures_root(raw)
+    if not root:
+        return {"symbol": raw, "auto": False, "source": "fixed"}
+
+    now = time.time()
+    _, tok = _pick_tradovate_token(futures_cfg) if futures_cfg is not None else (None, None)
+    tok_fp = _token_fingerprint(tok) if tok else ""
+
+    with front_month_lock:
+        cached = dict(tradovate_front_month_cache.get(root) or {})
+
+    if allow_network and tok:
+        ttl = FRONT_MONTH_FAIL_TTL_SEC if cached.get("failed") else FRONT_MONTH_LIST_TTL_SEC
+        token_changed = bool(cached.get("token_fp")) and cached.get("token_fp") != tok_fp
+        if not cached or token_changed or (now - float(cached.get("fetched_at") or 0)) > ttl:
+            resolve_front_month_via_tradovate(root, futures_cfg)
+            with front_month_lock:
+                cached = dict(tradovate_front_month_cache.get(root) or {})
+
+    # Tier 1: Official Tradovate isFront designation
+    if cached.get("front") and today is None:
+        return {"symbol": cached["front"], "auto": True, "root": root, "source": "tradovate_api"}
+
+    # Tier 2: Roll calendar (+ confirmation against Tradovate listed contracts if cached)
+    contract = resolve_front_month_calendar(root, today=today)
+    source = "calendar"
+    names = cached.get("names") or []
+    if names:
+        if contract in names:
+            source = "calendar+tradovate"
+        else:
+            ref_year = (today.year if today else time.gmtime().tm_year)
+            want = _contract_sort_key(contract, root, ref_year)
+            keyed = sorted(
+                (k, n) for n in names for k in [_contract_sort_key(n, root, ref_year)] if k
+            )
+            later = [n for k, n in keyed if want is None or k >= want]
+            if later or keyed:
+                contract = (later or [keyed[-1][1]])[0]
+                source = "tradovate"
+    return {"symbol": contract or raw, "auto": True, "root": root, "source": source}
+
+
+def get_resolved_whitelist_contracts(futures_cfg: dict, allow_network: bool = False) -> dict:
+    """Map each auto-rollover whitelist target symbol to its currently resolved contract (for the Web UI)."""
+    out = {}
+    for rule in ((futures_cfg or {}).get("whitelist_rules") or {}).values():
+        if not isinstance(rule, dict):
+            continue
+        tgt = (rule.get("target_symbol") or "").strip()
+        if tgt and tgt not in out and auto_futures_root(tgt):
+            res = resolve_active_futures_symbol(tgt, futures_cfg, allow_network=allow_network)
+            out[tgt] = {"contract": res["symbol"], "source": res["source"]}
+    return out
+
+
+def refresh_whitelist_front_months(futures_cfg: dict, log_fn=None):
+    """Synchronously refresh Tradovate front-month cache for every auto-rollover root in use."""
+    roots = {
+        auto_futures_root((r or {}).get("target_symbol", ""))
+        for r in ((futures_cfg or {}).get("whitelist_rules") or {}).values() if isinstance(r, dict)
+    }
+    for root in sorted(r for r in roots if r):
+        resolve_front_month_via_tradovate(root, futures_cfg, log_fn=log_fn)
 
 # Shared state for Futures Copier (Lucid Trading, Topstep, Apex, etc.) & External/Tradovate Master
 lucid_lock = threading.Lock()
@@ -122,6 +440,8 @@ def reset_futures_runtime_state():
     """Clear in-memory open tickets and dispatched order history (used by unit tests)."""
     with tradovate_token_status_lock:
         tradovate_token_status.clear()
+    with front_month_lock:
+        tradovate_contract_list_cache.clear()
     with lucid_lock:
         lucid_open_tickets.clear()
         target_open_tickets.clear()
@@ -229,15 +549,15 @@ def get_default_futures_config() -> dict:
             }
         },
         "whitelist_rules": {
-            "XAUUSD247": {"target_symbol": "MGCZ6", "sizing_mode": "multiplier", "multiplier": 2.5, "fixed_contracts": 1, "min_contracts": 1, "max_contracts": 20},
-            "XAUUSD.tv": {"target_symbol": "MGCZ6", "sizing_mode": "multiplier", "multiplier": 250.0, "fixed_contracts": 1, "min_contracts": 1, "max_contracts": 20},
-            "XAUUSD.a": {"target_symbol": "MGCZ6", "sizing_mode": "multiplier", "multiplier": 10.0, "fixed_contracts": 1, "min_contracts": 1, "max_contracts": 20},
-            "XAUUSD": {"target_symbol": "MGCZ6", "sizing_mode": "fixed", "multiplier": 10.0, "fixed_contracts": 2, "min_contracts": 1, "max_contracts": 20},
-            "NAS100.r": {"target_symbol": "MNQZ6", "sizing_mode": "multiplier", "multiplier": 10.0, "fixed_contracts": 1, "min_contracts": 1, "max_contracts": 20},
-            "NAS100.a": {"target_symbol": "MNQZ6", "sizing_mode": "multiplier", "multiplier": 10.0, "fixed_contracts": 1, "min_contracts": 1, "max_contracts": 20},
-            "NAS100": {"target_symbol": "MNQZ6", "sizing_mode": "multiplier", "multiplier": 10.0, "fixed_contracts": 1, "min_contracts": 1, "max_contracts": 20},
-            "US100.cash": {"target_symbol": "MNQZ6", "sizing_mode": "multiplier", "multiplier": 10.0, "fixed_contracts": 1, "min_contracts": 1, "max_contracts": 20},
-            "BTCUSD": {"target_symbol": "MBTZ6", "sizing_mode": "multiplier", "multiplier": 10.0, "fixed_contracts": 1, "min_contracts": 1, "max_contracts": 10}
+            "XAUUSD247": {"target_symbol": "MGC", "sizing_mode": "multiplier", "multiplier": 2.5, "fixed_contracts": 1, "min_contracts": 1, "max_contracts": 20},
+            "XAUUSD.tv": {"target_symbol": "MGC", "sizing_mode": "multiplier", "multiplier": 250.0, "fixed_contracts": 1, "min_contracts": 1, "max_contracts": 20},
+            "XAUUSD.a": {"target_symbol": "MGC", "sizing_mode": "multiplier", "multiplier": 10.0, "fixed_contracts": 1, "min_contracts": 1, "max_contracts": 20},
+            "XAUUSD": {"target_symbol": "MGC", "sizing_mode": "fixed", "multiplier": 10.0, "fixed_contracts": 2, "min_contracts": 1, "max_contracts": 20},
+            "NAS100.r": {"target_symbol": "MNQ", "sizing_mode": "multiplier", "multiplier": 10.0, "fixed_contracts": 1, "min_contracts": 1, "max_contracts": 20},
+            "NAS100.a": {"target_symbol": "MNQ", "sizing_mode": "multiplier", "multiplier": 10.0, "fixed_contracts": 1, "min_contracts": 1, "max_contracts": 20},
+            "NAS100": {"target_symbol": "MNQ", "sizing_mode": "multiplier", "multiplier": 10.0, "fixed_contracts": 1, "min_contracts": 1, "max_contracts": 20},
+            "US100.cash": {"target_symbol": "MNQ", "sizing_mode": "multiplier", "multiplier": 10.0, "fixed_contracts": 1, "min_contracts": 1, "max_contracts": 20},
+            "BTCUSD": {"target_symbol": "MBT", "sizing_mode": "multiplier", "multiplier": 10.0, "fixed_contracts": 1, "min_contracts": 1, "max_contracts": 10}
         }
     }
 
@@ -347,6 +667,8 @@ def mask_futures_data(data: dict) -> dict:
 
     with lucid_lock:
         masked["open_tickets"] = dict(lucid_open_tickets)
+    # Read-only: current contract for auto-rollover whitelist symbols (e.g. {"MNQ": {"contract": "MNQZ6"}})
+    masked["resolved_contracts"] = get_resolved_whitelist_contracts(normalize_futures_config(data))
     return masked
 
 
@@ -377,6 +699,8 @@ def calculate_futures_order(src_symbol: str, src_lot: float, futures_cfg: dict, 
         min_c = max(1, int(rule.get("min_contracts", 1)))
         max_c = max(min_c, int(rule.get("max_contracts", 50)))
         contracts = max(min_c, min(max_c, int(round(raw_qty))))
+        # 'MNQ' / 'MNQ1!' -> current front month (e.g. 'MNQZ6'); dated contracts pass through
+        target_symbol = resolve_active_futures_symbol(target_symbol, futures_cfg)["symbol"]
         return target_symbol, contracts
 
     # Check if src_symbol is ALREADY a whitelisted target futures contract or in master_source.reverse_map
@@ -384,7 +708,8 @@ def calculate_futures_order(src_symbol: str, src_lot: float, futures_cfg: dict, 
     whitelisted_contracts = {r.get("target_symbol") for r in rules.values() if isinstance(r, dict) and r.get("target_symbol")}
     if src_symbol in rev_map or src_symbol in whitelisted_contracts or extract_futures_root(src_symbol):
         contracts = max(1, int(round(float(src_lot) * float(scale))))
-        return src_symbol, contracts
+        # A continuous Master ticker (e.g. TradingView 'MNQ1!') cannot be ordered on Tradovate as-is
+        return resolve_active_futures_symbol(src_symbol, futures_cfg)["symbol"], contracts
 
     return None
 
@@ -615,7 +940,7 @@ def execute_target_http(order_payload: dict, target_cfg: dict, log_fn):
             req = urllib.request.Request(
                 url,
                 data=json.dumps(body).encode("utf-8"),
-                headers={"Content-Type": "application/json", "User-Agent": "MT5-Copier-Hub/3.0"},
+                headers={"Content-Type": "application/json", "User-Agent": "MT5-Copier-Hub/3.3"},
                 method="POST"
             )
             with urllib.request.urlopen(req, timeout=8) as resp:
@@ -1064,7 +1389,7 @@ class _TradovateStdlibWebSocket:
             f"Sec-WebSocket-Key: {ws_key}\r\n"
             f"Sec-WebSocket-Version: 13\r\n"
             f"Origin: https://trader.tradovate.com\r\n"
-            f"User-Agent: MT5-Copier-Hub/3.2\r\n\r\n"
+            f"User-Agent: MT5-Copier-Hub/3.3\r\n\r\n"
         )
         self.sock.sendall(handshake.encode("ascii"))
         resp = b""
@@ -1329,7 +1654,9 @@ def start_tradovate_token_renewer(load_cfg_fn, save_cfg_fn, log_fn, interval_sec
             first = False
             try:
                 cfg = load_cfg_fn()
-                renew_all_tradovate_tokens_once(cfg, save_cfg_fn, log_fn)
+                res = renew_all_tradovate_tokens_once(cfg, save_cfg_fn, log_fn)
+                # Keep the listed-contract cache warm so orders never wait on a front-month lookup
+                refresh_whitelist_front_months(res.get("config") or cfg, log_fn)
             except Exception as e:
                 log_fn("WARN", f"Tradovate token auto-renewer warning: {e}")
 

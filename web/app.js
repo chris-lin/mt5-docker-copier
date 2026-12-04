@@ -1182,6 +1182,16 @@ let symbolsData = {};
     saveLucidConfig();
   }
 
+  function renderResolvedContractHint(targetSymbol) {
+    const key = String(targetSymbol || '').trim();
+    const info = (lucidData.resolved_contracts || {})[key];
+    if (!info || !info.contract) return '';
+    const src = info.source === 'tradovate_api' ? 'Tradovate official front-month (isFront)'
+      : info.source === 'calendar+tradovate' ? 'roll calendar, confirmed on Tradovate'
+      : info.source === 'tradovate' ? 'Tradovate listed contract' : 'roll calendar';
+    return `<div style="font-size: 0.72rem; color: var(--success); margin-top: 0.2rem; font-family: var(--font-mono);" title="Auto front-month (${escapeHtml(src)})">↳ Auto: ${escapeHtml(info.contract)}</div>`;
+  }
+
   function renderLucidRulesTable() {
     const tbody = document.getElementById('lucid-rules-body');
     if (!tbody) return;
@@ -1210,7 +1220,8 @@ let symbolsData = {};
           </td>
           <td>
             <div class="mobile-only-label">Target Futures Contract</div>
-            <input type="text" value="${escapeHtml(r.target_symbol || '')}" onchange="updateLucidRule('${escapeJs(src)}', 'target_symbol', this.value)" style="width: 120px; font-family: var(--font-mono);">
+            <input type="text" value="${escapeHtml(r.target_symbol || '')}" onchange="updateLucidRule('${escapeJs(src)}', 'target_symbol', this.value)" style="width: 120px; font-family: var(--font-mono);" title="Use MNQ / MGC / MBT (or MNQ1!) to auto-roll to the front month, or a dated contract like MNQZ6 to pin it">
+            ${renderResolvedContractHint(r.target_symbol)}
           </td>
           <td>
             <div class="mobile-only-label">Sizing Mode</div>

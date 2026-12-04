@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v3.3] - 2026-12-04
+
+### Added & Changed
+- **Automatic Front-Month Futures Contract Rollover (`futures_copier.py`, `web/app.js`, `web/index.html`, `config_templates/futures_copier.example.json`)**:
+  - Whitelist `target_symbol` now accepts canonical root tickers (`MNQ`, `MGC`, `MBT`, `MES`, `MYM`, `NQ`, `GC`, `ES`, `YM`, `BTC`) or continuous tickers (`MNQ1!`, `MGC1!`) in addition to explicit dated contracts (`MNQZ6`, `MGCZ6`).
+  - Added two-tier front-month resolution (`resolve_active_futures_symbol()`): queries Tradovate's `/v1/contract/suggest` + `/v1/contractMaturity/items` (`isFront == true`) as the primary source (cached in memory for 6 hours and pre-warmed by the background token renewer), with a deterministic CME/COMEX roll-calendar fallback (`resolve_front_month_calendar()`) for equity index quarterly, COMEX gold bi-monthly, and CME crypto monthly schedules when no Tradovate token is configured.
+  - Open positions pin the exact dated contract resolved at `OPEN` time inside `target_open_tickets`, ensuring `PARTIAL` and `CLOSE` orders still close the original contract even if a trade spans across rollover day.
+  - Exposed read-only `resolved_contracts` in `GET /api/futures` and added live `↳ Auto: <CONTRACT>` badges beneath whitelist rule inputs in the Web Dashboard.
+- **Multi-Account Independent Tradovate Token Sync & Health Monitoring (`futures_copier.py`, `copier_hub.py`, `web/app.js`, `web/index.html`)**:
+  - Updated `POST /api/tradovate-sync` (`auto_match: true`) and `match_tradovate_accounts_to_config()` so the **`🔖 ⚡ Sync Tradovate to Copier`** bookmarklet matches incoming tokens by `account_id` / `account_spec` and updates **only** the corresponding prop firm target (e.g., syncing Apex never overwrites Tradeify or Master).
+  - Added the `#tv-sync-picker-modal` account/destination selector when a newly synced Tradovate login does not match any saved target yet, including sub-account selection for logins holding multiple accounts.
+  - Added thread-safe in-memory per-account token health tracking (`tradovate_token_status`, invalidated automatically via SHA-256 token fingerprint on change) with an early 15-second startup check and 35-minute renewal updates, displaying `🟢 Token Active` / `🔴 Token Expired` badges on each Tradovate Target card and `Tradovate Master`.
+
+---
+
 ## [v3.2] - 2026-11-16
 
 ### Added & Changed

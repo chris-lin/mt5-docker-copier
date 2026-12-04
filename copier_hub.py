@@ -40,7 +40,7 @@ from futures_copier import (
     start_tradovate_master_poller,
 )
 
-VERSION = "3.0"
+VERSION = "3.3"
 
 HOST = "0.0.0.0"
 VANTAGE_PORT = 9001
