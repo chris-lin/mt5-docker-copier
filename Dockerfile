@@ -19,5 +19,5 @@ RUN apt-get update && \
 
 WORKDIR /mt5
 
-# 改用 wine 執行，保留 tail 防止閃退洗版
-CMD ["sh", "-c", "rm -rf /tmp/.X* && Xvfb :99 -screen 0 1024x768x16 -nolisten tcp & sleep 2 && wine /mt5/terminal64.exe /portable /config:mt5-server.ini || tail -f /dev/null"]
+# 改用 wine 執行，並透過 wineserver -w 等待 LiveUpdate 子行程與重啟後的 MT5，避免被 Docker 誤判退出
+CMD ["sh", "-c", "rm -rf /tmp/.X* && Xvfb :99 -screen 0 1024x768x16 -nolisten tcp & sleep 2 && wine /mt5/terminal64.exe /portable /config:mt5-server.ini && wineserver -w || tail -f /dev/null"]
